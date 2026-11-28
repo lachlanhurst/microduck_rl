@@ -481,11 +481,12 @@ def test_dukki_head_pose_commands_within_the_stops(task):
     roll_cap = dukki.HEAD_ROLL_COMMAND_SHARE * np.radians(dk.HEAD_ROLL_LIMIT_DEG)
     assert stages[-1]["ranges"][i] == pytest.approx((-roll_cap, roll_cap))
     assert base_stages[-1]["ranges"][i][1] > roll_cap  # the base task keeps its own (wider) range
-    # The neck can pitch only about 12 degrees above HOME before its stop.
+    # The neck can pitch only about 17 degrees above HOME before its stop (about 12 before the neck
+    # was modified to tilt further back, 28/11/2026).
     neck = dukki.HEAD_POSE_JOINTS.index("neck_pitch")
     neck_cap = dukki.HEAD_ROLL_COMMAND_SHARE * (clip["neck_pitch"][1] - dukki.home_rad("neck_pitch"))
     assert stages[-1]["ranges"][neck][1] == pytest.approx(neck_cap)
-    assert neck_cap < np.radians(12.0)
+    assert neck_cap < np.radians(17.0)
     assert cfg.actions["joint_pos"].clip == {k: pytest.approx(v) for k, v in clip.items()}
     assert base.actions["joint_pos"].clip is None
 

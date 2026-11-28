@@ -118,14 +118,16 @@ def limit_head_roll(spec: mujoco.MjSpec, limit_deg: float | None = None) -> mujo
 # zeros the calibration jig gave (averaged over four seatings) (dukki hardware.md section 12,
 # hardware/calibration/). The same table as the firmware's
 # duck-control model::JOINT_TRAVEL_DEG; keep the two together. The mouth is
-# not in the MJCF.
+# not in the MJCF. The neck's back end (+) moved from +34.4 to +39.6 deg on
+# 28/11/2026, when the neck was modified to tilt further back (read from robotd
+# with the neck at its new end); its forward end is unchanged.
 JOINT_TRAVEL_DEG: dict[str, tuple[float, float]] = {
     "left_hip_yaw": (-44.8, 43.2),
     "left_hip_roll": (-19.8, 27.6),
     "left_hip_pitch": (-228.3, 82.1),
     "left_knee": (-117.4, 87.9),
     "left_ankle": (-77.9, 71.8),
-    "neck_pitch": (-150.8, 34.4),
+    "neck_pitch": (-150.8, 39.6),
     "head_pitch": (-85.6, 95.6),
     "head_yaw": (-177.2, 168.3),
     "head_roll": (-20.4, 20.9),
