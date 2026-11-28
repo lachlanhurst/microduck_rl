@@ -4817,7 +4817,8 @@ class VelocityCommandCommandOnly(UniformVelocityCommand):
         self.vel_command_w[turn_ids] = self.vel_command_b[turn_ids]
 
     def _resample_slow_walk(self, ids: torch.Tensor) -> None:
-        """Slow straight walking: |vx| in ``slow_walk_speed``, either way, no strafe or turn.
+        """Slow straight walking: |vx| in ``slow_walk_speed``, either way, no strafe or turn (or, for
+        ``slow_walk_side_share`` of them, slow sideways steps, |vy| in the same range).
 
         Uniform sampling over the full ranges puts few commands where the robot is only asked
         to walk slowly, and a policy that stands still there keeps most of the tracking reward:
@@ -4830,6 +4831,12 @@ class VelocityCommandCommandOnly(UniformVelocityCommand):
         self.vel_command_b[ids, 0] = sign * speed
         self.vel_command_b[ids, 1] = 0.0
         self.vel_command_b[ids, 2] = 0.0
+        side = torch.rand(len(ids), device=self.device) < getattr(self.cfg, "slow_walk_side_share", 0.0)
+        if side.any():
+            # Slow sideways steps (Dukki, 28/11/2026: from standing, nothing under 0.15 m/s sideways).
+            y_top = max(abs(v) for v in self.cfg.ranges.lin_vel_y)
+            self.vel_command_b[ids[side], 1] = (sign * speed.clamp(max=y_top))[side]
+            self.vel_command_b[ids[side], 0] = 0.0
         self.is_standing_env[ids] = False
         self.vel_command_w[ids] = self.vel_command_b[ids]
 
@@ -4880,6 +4887,9 @@ class VelocityCommandCommandOnlyCfg(UniformVelocityCommandCfg):
     # envs the turn-in-place bucket did not take.
     rel_slow_walk_envs: float = 0.0
     slow_walk_speed: tuple[float, float] = (0.1, 0.25)
+    # Share of the slow-walk draws that step sideways instead (|vy| in slow_walk_speed, capped at
+    # the lin_vel_y range, no forward or turn). 0 = all straight ahead or back, as before.
+    slow_walk_side_share: float = 0.0
 
     def build(self, env: ManagerBasedRlEnv) -> "VelocityCommandCommandOnly":
         return VelocityCommandCommandOnly(self, env)

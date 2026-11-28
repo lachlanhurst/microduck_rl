@@ -103,6 +103,15 @@ The critic keeps the true joint velocity (privileged).
     (``DUKKI_SOFT_GROUND``, ``DUKKI_SOLE_TORSION``, the ``Mjlab-Velocity-Terrain-...-Dukki`` tasks),
     and a wider speed command range (``DUKKI_LIN_VEL_X``).
 
+14. Walking straight and turning evenly, off by default. ``DUKKI_STRAIGHT="weight,std[,tau]"`` adds
+    ``track_heading_drift``: the yaw-rate error averaged over ``tau`` seconds (default 2), which is the
+    heading error built up over that time divided by it, scored exp(-e^2/std^2). The fine yaw term's
+    one-second average with std 0.3 hardly sees a robot that veers 5 to 10 deg/s or turns one way 0.15
+    rad/s slower than the other: mpush2 12750 in simulation drifted 26 to 83 deg per 7 s at zero turn,
+    and at 0.5 m/s turned +0.36 against -0.57 rad/s for +-0.5. The average restarts with the episode and
+    whenever the command changes, so it prices the held turn rate, not the response to a new command.
+    The mirror loss that goes with it is tasks/mirror_ppo.py (``DUKKI_MIRROR``).
+
 Gain sweep. ``DUKKI_KP`` [N.m/rad] and ``DUKKI_KD`` [N.m.s/rad] set the gains
 of every joint (default dukki_constants.J288_KP / J288_KD). They are read when
 the tasks are registered, so set them on the command line:
@@ -344,6 +353,63 @@ def track_ang_vel_smoothed(
     return torch.exp(-torch.square(ema) / std**2)
 
 
+#: Time constant of the heading-drift term's yaw-rate error average [s] (module docstring, 14).
+HEADING_TAU_S = 2.0
+#: A twist command change bigger than this (m/s or rad/s, any component) restarts the average.
+HEADING_CMD_CHANGE = 0.02
+
+
+def track_heading_drift(
+    env,
+    std: float,
+    command_name: str = "twist",
+    tau_s: float = HEADING_TAU_S,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """exp(-EMA(wz_cmd - wz)^2 / std^2) averaged over ``tau_s`` (module docstring, 14): veering while
+    asked to go straight, and turning faster or slower than asked, held over a couple of seconds. The
+    average restarts at an episode start and wherever the twist command changed this step."""
+    asset: Entity = env.scene[asset_cfg.name]
+    cmd = env.command_manager.get_command(command_name)
+    err = cmd[:, 2] - asset.data.root_link_ang_vel_b[:, 2]
+    ema = getattr(env, "_dukki_heading_err_ema", None)
+    last = getattr(env, "_dukki_heading_last_cmd", None)
+    if ema is None or ema.shape != err.shape:
+        ema = torch.zeros_like(err)
+        last = cmd.clone()
+    ema = ema.clone()
+    restart = (env.episode_length_buf <= 1) | (torch.abs(cmd - last).amax(dim=1) > HEADING_CMD_CHANGE)
+    ema[restart] = 0.0
+    alpha = min(1.0, float(env.step_dt) / max(tau_s, 1e-6))
+    ema = (1.0 - alpha) * ema + alpha * err
+    env._dukki_heading_err_ema = ema
+    env._dukki_heading_last_cmd = cmd.clone()
+    return torch.exp(-torch.square(ema) / std**2)
+
+
+def dukki_straight() -> tuple[float, float, float] | None:
+    """``DUKKI_STRAIGHT`` ("weight,std[,tau]"): the heading-drift term (module docstring, 14). Unset: off."""
+    text = os.environ.get("DUKKI_STRAIGHT")
+    if not text:
+        return None
+    v = [float(x) for x in text.split(",")]
+    if len(v) not in (2, 3) or v[0] <= 0.0 or v[1] <= 0.0 or (len(v) == 3 and v[2] <= 0.0):
+        raise ValueError(f"DUKKI_STRAIGHT must be weight,std[,tau] > 0; got {text!r}")
+    return v[0], v[1], (v[2] if len(v) == 3 else HEADING_TAU_S)
+
+
+def use_straight_walking(cfg: ManagerBasedRlEnvCfg, spec: tuple[float, float, float] | None = None) -> ManagerBasedRlEnvCfg:
+    spec = dukki_straight() if spec is None else spec
+    if spec is None or "track_linear_velocity" not in cfg.rewards:
+        return cfg
+    cfg.rewards["track_heading_drift"] = RewardTermCfg(
+        func=track_heading_drift,
+        weight=spec[0],
+        params={"std": spec[1], "tau_s": spec[2], "command_name": "twist"},
+    )
+    return cfg
+
+
 def _weight_std(name: str) -> tuple[float, float] | None:
     text = os.environ.get(name)
     if not text:
@@ -383,14 +449,25 @@ def dukki_fine_lin_vel() -> tuple[float, float] | None:
 
 
 def dukki_slow_walk() -> tuple[float, tuple[float, float]]:
-    """``DUKKI_SLOW_WALK`` ("share" or "share,lo,hi"): share of command resamples that are slow
-    straight walking, and their |vx| range (default 0.1 to 0.25 m/s). Unset: share 0."""
+    """``DUKKI_SLOW_WALK`` ("share", "share,lo,hi" or "share,lo,hi,side"): share of command resamples
+    that are slow straight walking, and their |vx| range (default 0.1 to 0.25 m/s). Unset: share 0.
+    ``side`` (see dukki_slow_walk_side) is read separately."""
     parts = [float(v) for v in (os.environ.get("DUKKI_SLOW_WALK", "") or "0").split(",")]
     share = parts[0]
-    speed = (parts[1], parts[2]) if len(parts) == 3 else (0.1, 0.25)
-    if len(parts) not in (1, 3) or not 0.0 <= share < 1.0 or not 0.0 < speed[0] <= speed[1]:
-        raise ValueError(f"DUKKI_SLOW_WALK must be share[,lo,hi] with share in [0, 1), 0 < lo <= hi; got {parts}")
+    speed = (parts[1], parts[2]) if len(parts) >= 3 else (0.1, 0.25)
+    if len(parts) not in (1, 3, 4) or not 0.0 <= share < 1.0 or not 0.0 < speed[0] <= speed[1]:
+        raise ValueError(f"DUKKI_SLOW_WALK must be share[,lo,hi[,side]] with share in [0, 1), 0 < lo <= hi; got {parts}")
     return share, speed
+
+
+def dukki_slow_walk_side() -> float:
+    """The fourth ``DUKKI_SLOW_WALK`` value: the share of slow-walk commands that step sideways instead
+    (28/11/2026: the robot and simulation both stand still under 0.15 m/s sideways). Default 0."""
+    parts = (os.environ.get("DUKKI_SLOW_WALK", "") or "0").split(",")
+    side = float(parts[3]) if len(parts) == 4 else 0.0
+    if not 0.0 <= side <= 1.0:
+        raise ValueError(f"DUKKI_SLOW_WALK's side share must be in [0, 1]; got {side}")
+    return side
 
 
 def dukki_action_rate() -> float | None:
@@ -465,6 +542,7 @@ def use_slow_walk_training(
         if slow_share > 0.0:
             twist.rel_slow_walk_envs = slow_share
             twist.slow_walk_speed = tuple(slow_speed)
+            twist.slow_walk_side_share = dukki_slow_walk_side()
     return cfg
 
 
@@ -860,7 +938,7 @@ def make_dukki_variant(
             params={"action_name": "joint_pos", "overshoot": OVER_LIMIT_TORQUE / kp},
         )
     cfg = use_kd_range(use_friction_ramp(use_dukki_friction(cfg)))
-    cfg = use_action_rate_weight(use_slow_walk_training(cfg))
+    cfg = use_straight_walking(use_action_rate_weight(use_slow_walk_training(cfg)))
     cfg = use_feet_squeeze(use_big_pushes(use_walk_margin(use_speed_range(use_sole_twist(use_sole_torsion(use_soft_ground(cfg)))))))
     return use_legs_lowpass(apply_joint_stops(use_dukki_calibration_spread(cfg)))
 
