@@ -84,7 +84,14 @@ def main():
                     "(+ = toe down), a sole thicker at one end than the other")
     ap.add_argument("--bias", help="joint=deg[,joint=deg]: a fixed encoder offset (reading = true + offset, targets in the reading "
                     "frame, as a wrong zero on the robot); every other joint's offset is set to 0")
+    ap.add_argument("--friction", help="regex=scale[,regex=scale]: fixed per-joint friction scales on BAM's fit, every joint "
+                    "1.0 unless a pattern matches it (last match wins), in place of training's per-episode draw")
     ap.add_argument("--json")
+    ap.add_argument("--cmds", help="vx:vy:wz[,vx:vy:wz]: exactly these commands, one group each, in place of "
+                    "--speeds x --sides x --yaws (write --cmds=... when the first is negative)")
+    ap.add_argument("--track", help="write every leg joint's reading, target and motor torque per tick, from the end of "
+                    "the ramp, to this .npz: what robotd's state stream holds on the robot (30/11/2026, for the joint "
+                    "friction comparison, dukki scratch/friction_load/)")
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
 
@@ -95,6 +102,8 @@ def main():
     sides = [float(v) for v in args.sides.split(",")]
     de.SCENARIOS = {(f"fwd{v:.2f}" + (f" side{s:+.2f}" if s else "") + (f" yaw{w:+.1f}" if w else "")): (v, s, w)
                     for v in speeds for s in sides for w in yaws}
+    if args.cmds:
+        de.SCENARIOS = {f"cmd {c}": tuple(float(x) for x in c.split(":")) for c in args.cmds.split(",")}
     total = STAND_S + RAMP_S + args.seconds
     torch.manual_seed(args.seed)
     env, wrapped, runner, cmd = de.build(os.environ.get("TASK", "Mjlab-Velocity-Flat-Backlash-Dukki"), args.per, total,
@@ -153,6 +162,24 @@ def main():
         foot_sites = [cpu_m.site("robot/left_foot").id, cpu_m.site("robot/right_foot").id]
         jadr = [cpu_m.jnt_qposadr[cpu_m.joint("robot/" + n).id] for n in jn]
         print("encoder offsets (deg): " + ", ".join(f"{n} {np.degrees(float(eb[0, i])):+.1f}" for i, n in enumerate(jn) if float(eb[0, i]) != 0.0))
+    if args.friction is not None:
+        import re
+        from mjlab_microduck.actuator.friction_dr_bam import FrictionDRMixin
+        rules = [(re.compile(k), float(v)) for k, v in (item.split("=") for item in filter(None, args.friction.split(",")))]
+        for a in robot.actuators:
+            if not isinstance(a, FrictionDRMixin):
+                continue
+            names_a = [n.split("/")[-1] for n in a.target_names]
+            scale = torch.ones(env.num_envs, len(names_a), device=env.device)
+            for j, n in enumerate(names_a):
+                for rx, v in rules:
+                    if rx.fullmatch(n):
+                        scale[:, j] = v
+            a.friction_scale = scale
+            print("friction scales: " + ", ".join(f"{n} {float(scale[0, j]):.2f}" for j, n in enumerate(names_a) if float(scale[0, j]) != 1.0))
+    stand_err = []
+    term_jp = env.action_manager.get_term("joint_pos")
+    term_names = [n.split("/")[-1] for n in term_jp._target_names]
     stand_tau = []
     if args.com_y is not None:
         mm = env.sim.mj_model
@@ -189,6 +216,12 @@ def main():
     corr_log, cap_log = [], []
     obs = wrapped.get_observations()
     prev_action = None
+    trk_q, trk_tau, trk_T = [], [], []
+    if args.track:
+        LEGN = [f"{sd}_{j}" for sd in ("left", "right") for j in ("hip_yaw", "hip_roll", "hip_pitch", "knee", "ankle")]
+        trk_cols = [term_names.index(nm) for nm in LEGN]
+        trk_ids = torch.arange(robot.data.joint_pos.shape[1], device=env.device)[term_jp._target_ids][trk_cols]
+        act_cols = [[nm.split("/")[-1] for nm in names].index(nm) for nm in LEGN]
     with torch.no_grad():
         for k in range(steps):
             t = k * dt
@@ -208,7 +241,14 @@ def main():
                     cap_log.append((corr.abs() >= hold[1] - 1e-6).float())
             de.pin_commands(env, c)
             action = policy(obs)
+            if args.track and t >= STAND_S + RAMP_S:
+                # As robotd's frame: the readings the policy is about to act on, the motor torque at that moment (under
+                # the previous target), and below the target this tick produces.
+                trk_q.append((robot.data.joint_pos + robot.data.encoder_bias)[:, trk_ids].cpu())
+                trk_tau.append(env.sim.data.qfrc_actuator[:, act._dof_ids][:, act_cols].cpu())
             obs, _, dones, extras = wrapped.step(action)
+            if args.track and t >= STAND_S + RAMP_S:
+                trk_T.append(term_jp._processed_actions[:, trk_cols].cpu())
             timeouts = extras.get("time_outs", torch.zeros_like(dones))
             fell |= dones.bool() & ~timeouts.bool()
             if 1.0 <= t < STAND_S:
@@ -232,6 +272,8 @@ def main():
                 tq = act.reported_torque if getattr(act, "reported_torque", None) is not None else \
                     env.sim.data.qfrc_actuator[:, act._dof_ids]
                 stand_tau.append(tq.abs().mean(0))
+                # target minus position in the reading frame, as robotd reports it on the robot
+                stand_err.append((term_jp._processed_actions - (robot.data.joint_pos + robot.data.encoder_bias)[:, term_jp._target_ids]).mean(0))
             if t < t_meas:
                 prev_action = action.clone()
                 down = feet.data.found[..., 0] > 0 if feet.data.found.dim() == 3 else feet.data.found > 0
@@ -279,6 +321,14 @@ def main():
     dact = torch.stack(dact)
     rew = torch.stack(rew)                                   # (T, n, terms)
     out = {}
+    if args.track:
+        np.savez_compressed(
+            args.track, q=torch.stack(trk_q).numpy(), target=torch.stack(trk_T).numpy(), tau=torch.stack(trk_tau).numpy(),
+            gid=gid.cpu().numpy(), fell=fell.cpu().numpy(), labels=np.array(list(de.SCENARIOS)),
+            cmds=np.array(list(de.SCENARIOS.values()), dtype=float), dt=dt, names=np.array(LEGN), skip_s=SKIP_S,
+            vx=vx.cpu().numpy(), vy=vy.cpu().numpy(), yaw_rate=yaw_rate.cpu().numpy(),
+            steps_per_s=(touch.sum(1) / window).cpu().numpy(), friction=str(args.friction),
+            kp=float(os.environ.get("DUKKI_KP", "nan")), kd=float(os.environ.get("DUKKI_KD", "nan")))
     print(f"IMU roll {args.imu_roll:+.1f} deg: gravity seen standing {torch.stack(grav_obs).mean(0).cpu().numpy().round(4)}")
     if legs_roll:
         lr = np.array(legs_roll)
@@ -288,6 +338,10 @@ def main():
     print("standing |torque| N.m, left/right: " + ", ".join(
         f"{n[5:]} {st_tau[names.index(n)]:.3f}/{st_tau[names.index(n.replace('left', 'right'))]:.3f}"
         for n in names if n.startswith("left_")))
+    se = np.degrees(torch.stack(stand_err).mean(0).cpu().numpy())
+    print("standing target minus joint, deg, left / right mirrored (sign flipped): " + ", ".join(
+        f"{n[5:]} {se[term_names.index(n)]:+.1f}/{-se[term_names.index(n.replace('left', 'right'))]:+.1f}"
+        for n in term_names if n.startswith("left_")))
     print(f"checkpoint {args.checkpoint}; legs {os.environ.get('LEGS_ALPHA', '0.84')} head {os.environ.get('HEAD_ALPHA', '0.5')}; "
           f"friction {os.environ.get('DUKKI_FRICTION', 'task default')}; {args.per} robots per speed, {window:.1f} s measured")
     for i, label in enumerate(de.SCENARIOS):
