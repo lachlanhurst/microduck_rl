@@ -526,6 +526,62 @@ def test_dukki_tasks_randomise_friction_per_joint():
         assert all(t.params["scale_range"] == dukki.DUKKI_FRICTION_SCALE_RANGE for t in terms), task
 
 
+def test_friction_model_draw(monkeypatch):
+    """DUKKI_FRICTION_MODEL: a level the robot's joints share, each joint's own factor, and in a share of the
+    episodes one or two leg joints multiplied again. Unset, the even draw over the range is unchanged."""
+    from types import SimpleNamespace
+
+    from mjlab_microduck.actuator.friction_dr_bam import FrictionDRMixin
+    from mjlab_microduck.tasks import dukki
+
+    names = [f"{side}_{j}" for side in ("left", "right") for j in ("hip_yaw", "hip_roll", "hip_pitch", "knee", "ankle")]
+    names = names[:5] + ["neck_pitch", "head_pitch", "head_yaw", "head_roll"] + names[5:]
+    n = 20000
+
+    class Fake(FrictionDRMixin):
+        def __init__(self):
+            self._dof_ids = list(range(len(names)))
+            self.target_names = [f"robot/{name}" for name in names]
+            self.friction_scale = torch.ones(n, 1)
+
+    def draw(model):
+        act = Fake()
+        env = SimpleNamespace(num_envs=n, device="cpu", scene={"robot": SimpleNamespace(actuators=[act])})
+        torch.manual_seed(0)
+        dukki.randomize_bam_friction_per_joint(env, None, (0.8, 4.0), model=model)
+        return act.friction_scale
+
+    even = draw(None)
+    assert even.shape == (n, len(names)) and float(even.min()) >= 0.8 and float(even.max()) <= 4.0
+
+    legs = [j for j, name in enumerate(names) if "neck" not in name and "head" not in name]
+    head = [j for j in range(len(names)) if j not in legs]
+    plain = draw((0.6, 1.4, 0.7, 1.4, 0.0, 1.5, 2.5))
+    assert float(plain.min()) >= 0.6 * 0.7 - 1e-6 and float(plain.max()) <= 1.4 * 1.4 + 1e-6
+    # The shared level shows as joints of one robot moving together.
+    assert float(torch.corrcoef(plain[:, [0, 12]].T)[0, 1]) > 0.3
+
+    sticky = draw((0.6, 1.4, 0.7, 1.4, 0.25, 1.5, 2.5))
+    assert float(sticky[:, head].max()) <= 1.4 * 1.4 + 1e-6          # never a head joint
+    assert float(sticky.max()) <= 1.4 * 1.4 * 2.5 + 1e-6
+    over = (sticky[:, legs] > 1.4 * 1.4 + 1e-6).sum(dim=1)           # joints only a sticky factor can reach
+    assert int(over.max()) <= 2
+    # Same seed, so the same level and joint factors: the ratio is the sticky factor alone.
+    ratio = sticky / plain
+    touched = (ratio > 1.0 + 1e-6).sum(dim=1)
+    assert int(touched.max()) == 2 and float(ratio.max()) <= 2.5 + 1e-5 and float(ratio[ratio > 1.0 + 1e-6].min()) >= 1.5 - 1e-5
+    assert abs(float((touched > 0).float().mean()) - 0.25) < 0.02
+    assert abs(float((touched == 2).float().mean()) - 0.125) < 0.02
+
+    monkeypatch.setenv("DUKKI_FRICTION_MODEL", "0.6,1.4,0.7,1.4,0.25,1.5,2.5")
+    assert dukki.dukki_friction_model() == (0.6, 1.4, 0.7, 1.4, 0.25, 1.5, 2.5)
+    monkeypatch.setenv("DUKKI_FRICTION_MODEL", "0.6,1.4,0.7")
+    with pytest.raises(ValueError):
+        dukki.dukki_friction_model()
+    monkeypatch.delenv("DUKKI_FRICTION_MODEL")
+    assert dukki.dukki_friction_model() is None
+
+
 def test_friction_scale_is_per_joint_in_the_env():
     """After a reset each joint has its own friction scale, inside the range."""
     from mjlab.envs import ManagerBasedRlEnv
@@ -620,5 +676,39 @@ def test_kp_is_scaled_per_joint_in_the_env():
             ratio = a.kp / a.default_kp
             assert float(ratio.min()) >= 0.85 - 1e-6 and float(ratio.max()) <= 1.15 + 1e-6
             assert float(ratio.std(dim=1).min()) > 0.0
+    finally:
+        env.close()
+
+def test_critic_physics_leaves_the_actor_alone():
+    """DUKKI_CRITIC_PHYSICS gives the critic each joint's friction scale and kd and the ground's softness;
+    the actor keeps its 61 inputs."""
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.tasks.registry import load_env_cfg
+
+    from mjlab_microduck.tasks import dukki
+
+    task = "Mjlab-Velocity-Flat-Backlash-Dukki"
+    plain = load_env_cfg(task, play=True)
+    cfg = dukki.use_critic_physics(load_env_cfg(task, play=True), enabled=True)
+    assert list(cfg.observations["actor"].terms) == list(plain.observations["actor"].terms)
+    assert list(cfg.observations["critic"].terms) == [*plain.observations["critic"].terms, "physics"] or "physics" in plain.observations["critic"].terms
+    assert dukki.use_critic_physics(load_env_cfg(task, play=True), enabled=False).observations["critic"].terms.keys() == plain.observations["critic"].terms.keys()
+    cfg.scene.num_envs = 4
+    env = ManagerBasedRlEnv(cfg=cfg, device="cpu")
+    try:
+        joints = sum(len(a._dof_ids) for a in env.scene["robot"].actuators)
+        width = 2 * joints + 1
+        assert dukki.critic_physics(env).shape == (4, width)  # same width before the first reset
+        obs, _ = env.reset()
+        assert obs["actor"].shape == (4, 61)
+        physics = dukki.critic_physics(env)
+        assert physics.shape == (4, width)
+        assert torch.equal(obs["critic"][:, -width:], physics)
+        lo, hi = dukki.dukki_friction_range()
+        friction, kd10, soft = physics[:, :joints], physics[:, joints:2 * joints], physics[:, -1]
+        assert float(friction.min()) >= lo - 1e-6 and float(friction.max()) <= hi + 1e-6
+        assert float(friction.std(dim=1).min()) > 0.0  # a scale per joint
+        assert 0.1 < float(kd10.min()) and float(kd10.max()) < 2.0
+        assert float(soft.abs().max()) == 0.0  # soft ground off
     finally:
         env.close()

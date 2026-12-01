@@ -112,6 +112,23 @@ The critic keeps the true joint velocity (privileged).
     whenever the command changes, so it prices the held turn rate, not the response to a new command.
     The mirror loss that goes with it is tasks/mirror_ppo.py (``DUKKI_MIRROR``).
 
+15. Observation history, off by default. ``DUKKI_HISTORY=frames`` gives the actor the last ``frames``
+    policy ticks of joint_pos, joint_vel and actions (oldest first within each term) in place of the
+    current one alone; the critic is unchanged. A one-frame policy cannot tell that the joint it pushed
+    last tick barely moved, so it learns one gait for the whole friction range rather than adapting to
+    the joints it has. The robot's right leg walks with more sag than the left (28/11/2026), and in sim
+    2 to 3 times friction on the right leg reproduces its posture and right veer.
+    scripts/dukki_widen_history.py widens a one-frame checkpoint to it (the new inputs start at zero
+    weight, so the widened policy acts exactly as the old one) for a fine-tune.
+
+16. The critic sees the randomised physics, off by default. ``DUKKI_CRITIC_PHYSICS=1`` adds a
+    ``physics`` term to the critic's observations: each joint's friction scale and kd as drawn for
+    the episode, and the contact time constant above the hard floor's (``DUKKI_SOFT_GROUND``). The
+    actor's 61 inputs are untouched, so nothing changes on the robot; the value estimate no longer
+    has to average over joints that are free or sticky and ground that is hard or soft. It changes
+    the critic's input size, so it is for a run from scratch (dukki docs/policy-fresh-run-plan.md,
+    run B), and a checkpoint trained with it loads only with it set.
+
 Gain sweep. ``DUKKI_KP`` [N.m/rad] and ``DUKKI_KD`` [N.m.s/rad] set the gains
 of every joint (default dukki_constants.J288_KP / J288_KD). They are read when
 the tasks are registered, so set them on the command line:
@@ -175,17 +192,43 @@ def dukki_friction_range() -> tuple[float, float]:
     return lo, hi
 
 
+#: Leg joints, by name: the ones a sticky-joint draw may pick (``DUKKI_FRICTION_MODEL``).
+_LEG_JOINT = re.compile(r".*(hip|knee|ankle).*")
+
+
+def dukki_friction_model() -> tuple[float, float, float, float, float, float, float] | None:
+    """``DUKKI_FRICTION_MODEL`` ("level_lo,level_hi,joint_lo,joint_hi,sticky_share,sticky_lo,sticky_hi"): the
+    friction draw in three parts, in place of one even draw per joint over ``DUKKI_FRICTION``. Unset: the even
+    draw. See ``randomize_bam_friction_per_joint``."""
+    text = os.environ.get("DUKKI_FRICTION_MODEL")
+    if not text:
+        return None
+    v = tuple(float(x) for x in text.split(","))
+    if len(v) != 7 or not (0.0 < v[0] <= v[1] and 0.0 < v[2] <= v[3] and 0.0 <= v[4] <= 1.0 and 0.0 < v[5] <= v[6]):
+        raise ValueError("DUKKI_FRICTION_MODEL must be level_lo,level_hi,joint_lo,joint_hi,sticky_share,sticky_lo,"
+                         f"sticky_hi with 0 < lo <= hi and a share in 0..1; got {text!r}")
+    return v
+
+
 def randomize_bam_friction_per_joint(
     env,
     env_ids: torch.Tensor | None,
     scale_range: tuple[float, float],
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    model: tuple[float, float, float, float, float, float, float] | None = None,
 ):
     """Like ``mdp.randomize_bam_friction``, but each joint gets its own scale.
 
     The friction-DR actuators hold ``friction_scale`` as (num_envs, 1), one scale for every joint;
     BAM multiplies its (num_envs, num_joints) friction budget by it, so a (num_envs, num_joints)
     scale works the same way, a joint at a time. Widened to that shape the first time.
+
+    ``model`` (``DUKKI_FRICTION_MODEL``, 30/11/2026) replaces the even draw over ``scale_range`` with the product
+    of three, after the ways a robot's friction varies: a level every joint of the robot shares for the episode
+    (temperature, wear, grease), each joint's own factor (servo to servo, assembly), and, in ``sticky_share`` of
+    the episodes, one or two leg joints (even odds) multiplied again (a joint that binds). The even draw over
+    0.8 to 4 gave ten leg joints all below 1.6 times, where the robot's measured under load (dukki
+    ``docs/policy-testing.md`` section 14.5), about once in a million episodes.
     """
     from mjlab_microduck.actuator.friction_dr_bam import FrictionDRMixin
 
@@ -194,23 +237,47 @@ def randomize_bam_friction_per_joint(
     else:
         env_ids = env_ids.to(env.device, dtype=torch.long)
     lo, hi = scale_range
+    n = len(env_ids)
+    level = None
+    if model is not None:
+        level_lo, level_hi, joint_lo, joint_hi, sticky_share, sticky_lo, sticky_hi = model
+        level = torch.rand(n, 1, device=env.device) * (level_hi - level_lo) + level_lo   # one per robot, every actuator
     for actuator in env.scene[asset_cfg.name].actuators:
         if not isinstance(actuator, FrictionDRMixin):
             continue
         joints = len(actuator._dof_ids)
         if actuator.friction_scale.shape[1] != joints:
             actuator.friction_scale = actuator.friction_scale.expand(-1, joints).clone()
-        actuator.friction_scale[env_ids] = torch.rand(len(env_ids), joints, device=env.device) * (hi - lo) + lo
+        if level is None:
+            actuator.friction_scale[env_ids] = torch.rand(n, joints, device=env.device) * (hi - lo) + lo
+            continue
+        scale = level * (torch.rand(n, joints, device=env.device) * (joint_hi - joint_lo) + joint_lo)
+        legs = [j for j, name in enumerate(actuator.target_names) if _LEG_JOINT.fullmatch(name.split("/")[-1])]
+        if sticky_share > 0.0 and len(legs) >= 2:
+            # Two different leg joints per robot (the two smallest of a random row); the second counts for half the
+            # sticky robots.
+            pick = torch.rand(n, len(legs), device=env.device).argsort(dim=1)[:, :2]
+            cols = torch.tensor(legs, device=env.device)[pick]                           # (n, 2)
+            sticky = torch.rand(n, device=env.device) < sticky_share
+            use = torch.stack([sticky, sticky & (torch.rand(n, device=env.device) < 0.5)], dim=1)
+            factor = torch.rand(n, 2, device=env.device) * (sticky_hi - sticky_lo) + sticky_lo
+            factor = torch.where(use, factor, torch.ones_like(factor))
+            scale.scatter_(1, cols, scale.gather(1, cols) * factor)
+        actuator.friction_scale[env_ids] = scale
 
 
 def use_dukki_friction(cfg: ManagerBasedRlEnvCfg, scale_range: tuple[float, float] | None = None) -> ManagerBasedRlEnvCfg:
-    """Swap every BAM friction randomisation in ``cfg`` for the per-joint Dukki one."""
+    """Swap every BAM friction randomisation in ``cfg`` for the per-joint Dukki one, drawn by
+    ``DUKKI_FRICTION_MODEL`` when that is set."""
     if scale_range is None:
         scale_range = dukki_friction_range()
+    model = dukki_friction_model()
     for term in cfg.events.values():
         if term is not None and term.func is microduck_mdp.randomize_bam_friction:
             term.func = randomize_bam_friction_per_joint
             term.params = {**term.params, "scale_range": tuple(scale_range)}
+            if model is not None:
+                term.params["model"] = model
     return cfg
 
 
@@ -882,6 +949,83 @@ def j288_reported_joint_vel(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Observation history (15 in the module docstring)
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: Actor terms that keep a history under ``DUKKI_HISTORY``.
+HISTORY_TERMS = ("joint_pos", "joint_vel", "actions")
+
+
+def dukki_history() -> int:
+    """``DUKKI_HISTORY``: policy ticks of each history term the actor sees (1, the default: the current one)."""
+    frames = int(os.environ.get("DUKKI_HISTORY", "") or "1")
+    if frames < 1:
+        raise ValueError(f"DUKKI_HISTORY must be 1 or more, got {frames}")
+    return frames
+
+
+def use_actor_history(cfg: ManagerBasedRlEnvCfg, frames: int | None = None) -> ManagerBasedRlEnvCfg:
+    """Give the actor ``frames`` ticks of HISTORY_TERMS, flattened oldest first per term."""
+    frames = dukki_history() if frames is None else frames
+    if frames <= 1:
+        return cfg
+    terms = cfg.observations["actor"].terms
+    for name in HISTORY_TERMS:
+        if name in terms:
+            # Deepcopy: the critic group may share the term object.
+            term = deepcopy(terms[name])
+            term.history_length = frames
+            term.flatten_history_dim = True
+            terms[name] = term
+    return cfg
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The critic sees the randomised physics (16 in the module docstring)
+# ─────────────────────────────────────────────────────────────────────────────
+
+#: The hard floor's contact time constant [s] (dukki_terrain.py: MuJoCo's default solref[0]); the critic's
+#: softness input is the time constant above it, zero on a hard floor and with soft ground off.
+HARD_FLOOR_TIME_CONSTANT = 0.02
+
+
+def dukki_critic_physics() -> bool:
+    """``DUKKI_CRITIC_PHYSICS``: whether the critic observes the episode's randomised physics. Default off."""
+    return os.environ.get("DUKKI_CRITIC_PHYSICS", "0").strip().lower() not in ("", "0", "false", "off")
+
+
+def critic_physics(env, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG) -> torch.Tensor:
+    """What the randomisation drew for each robot: per actuator, every joint's friction scale on BAM's
+    bench fit, then every joint's kd times 10 (N.m.s/rad, about 0.5 to 0.8); last, the contact time constant
+    above the hard floor's, in seconds. The width is the same before and after the first reset: a friction
+    scale still one column wide (one scale for every joint) is spread over the joints."""
+    from mjlab_microduck.actuator.friction_dr_bam import FrictionDRMixin
+
+    parts = []
+    for actuator in env.scene[asset_cfg.name].actuators:
+        joints = len(actuator._dof_ids)
+        if isinstance(actuator, FrictionDRMixin):
+            scale = actuator.friction_scale
+            parts.append(scale if scale.shape[1] == joints else scale.expand(-1, joints))
+        if isinstance(actuator, J288DRActuator) and actuator.kd is not None:
+            parts.append(actuator.kd * 10.0)
+    tc = getattr(env, "_dukki_contact_tc", None)
+    soft = torch.zeros(env.num_envs, 1, device=env.device) if tc is None else (tc - HARD_FLOOR_TIME_CONSTANT).unsqueeze(1)
+    return torch.cat([*parts, soft], dim=1).float()
+
+
+def use_critic_physics(cfg: ManagerBasedRlEnvCfg, enabled: bool | None = None) -> ManagerBasedRlEnvCfg:
+    """Add ``critic_physics`` to the critic's observations (default ``DUKKI_CRITIC_PHYSICS``). The actor's
+    are not touched."""
+    if not (dukki_critic_physics() if enabled is None else enabled) or "critic" not in cfg.observations:
+        return cfg
+    from mjlab.managers import ObservationTermCfg
+
+    cfg.observations["critic"].terms["physics"] = ObservationTermCfg(func=critic_physics)
+    return cfg
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Variant
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -940,6 +1084,7 @@ def make_dukki_variant(
     cfg = use_kd_range(use_friction_ramp(use_dukki_friction(cfg)))
     cfg = use_straight_walking(use_action_rate_weight(use_slow_walk_training(cfg)))
     cfg = use_feet_squeeze(use_big_pushes(use_walk_margin(use_speed_range(use_sole_twist(use_sole_torsion(use_soft_ground(cfg)))))))
+    cfg = use_critic_physics(use_actor_history(cfg))
     return use_legs_lowpass(apply_joint_stops(use_dukki_calibration_spread(cfg)))
 
 
