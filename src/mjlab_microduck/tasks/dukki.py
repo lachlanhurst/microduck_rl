@@ -129,6 +129,27 @@ The critic keeps the true joint velocity (privileged).
     the critic's input size, so it is for a run from scratch (dukki docs/policy-fresh-run-plan.md,
     run B), and a checkpoint trained with it loads only with it set.
 
+17. Feet kept planted in the sit-stand, off by default. ``DUKKI_SIT_STILL_FEET="feet_weight,yaw_weight"``
+    adds a cost on the squared speed of both soles (``feet_speed_squared``) and one on the trunk's
+    squared yaw rate (``trunk_yaw_rate_squared``) to the sit-stand tasks, at all times. On the robot
+    9248 and softcap2 10250 start every sit and every rise with a shake and a shuffle of the feet
+    (02/12/2026); in simulation, robot-like, softcap2 10250's soles travel about 150 mm with 6 to 7
+    lift-offs in the first second of a sit, the trunk twisting to and fro 5 times and turning about
+    30 deg by the end (scripts/dukki_sitstand_onset.py). The task dropped the walk's foot terms and
+    nothing else charged stepping.
+
+18. Fast walking commands, off by default. ``DUKKI_FAST_WALK="share,lo,hi[,yaw]"`` makes that share of
+    command resamples fast forward walking, vx in lo..hi m/s, no strafe, |wz| up to ``yaw`` rad/s
+    (mdp ``rel_fast_walk_envs``, drawn after the turn-in-place and slow-walk buckets). Run D 15995
+    fine-tuned with the twist range to 0.8 m/s (02/12/2026, run *_dukki-walk-fastD) gained only 0.1 m/s
+    of top speed: about 1 command in 10 was above 0.5 m/s.
+
+19. Sole friction range, off by default. ``DUKKI_FOOT_MU="lo,hi"`` draws each robot's sole friction
+    (both soles alike, once at startup) from lo..hi in place of the velocity recipe's 0.7 to 1.3. The
+    sole geoms have contact priority over the floor, so theirs is the friction used. fastE 19000 fell
+    forwards at speed on the robot (03/12/2026); in simulation it never falls at 0.5 or above and falls
+    forwards at 0.35, the feet slipping first (microduck_rl scripts/dukki_fall_probe.py).
+
 Gain sweep. ``DUKKI_KP`` [N.m/rad] and ``DUKKI_KD`` [N.m.s/rad] set the gains
 of every joint (default dukki_constants.J288_KP / J288_KD). They are read when
 the tasks are registered, so set them on the command line:
@@ -537,6 +558,44 @@ def dukki_slow_walk_side() -> float:
     return side
 
 
+def dukki_fast_walk() -> tuple[float, tuple[float, float], float]:
+    """``DUKKI_FAST_WALK`` ("share,lo,hi[,yaw]"): share of command resamples that are fast forward
+    walking, vx in lo..hi m/s, no strafe, |wz| up to ``yaw`` rad/s (default 0). Unset: share 0."""
+    text = os.environ.get("DUKKI_FAST_WALK", "")
+    if not text:
+        return 0.0, (0.5, 0.8), 0.0
+    parts = [float(v) for v in text.split(",")]
+    if len(parts) not in (3, 4):
+        raise ValueError(f"DUKKI_FAST_WALK must be share,lo,hi[,yaw]; got {text!r}")
+    share, lo, hi = parts[:3]
+    yaw = parts[3] if len(parts) == 4 else 0.0
+    if not 0.0 <= share < 1.0 or not 0.0 < lo <= hi or yaw < 0.0:
+        raise ValueError(f"DUKKI_FAST_WALK needs share in [0, 1), 0 < lo <= hi, yaw >= 0; got {text!r}")
+    return share, (lo, hi), yaw
+
+
+def dukki_foot_mu() -> tuple[float, float] | None:
+    """``DUKKI_FOOT_MU`` ("lo,hi"): the sole friction range (module docstring, 19). Unset: None, the
+    recipe's 0.7 to 1.3."""
+    text = os.environ.get("DUKKI_FOOT_MU", "")
+    if not text:
+        return None
+    parts = [float(v) for v in text.split(",")]
+    if len(parts) != 2 or not 0.0 < parts[0] <= parts[1]:
+        raise ValueError(f"DUKKI_FOOT_MU must be lo,hi with 0 < lo <= hi; got {text!r}")
+    return parts[0], parts[1]
+
+
+def use_foot_mu(cfg: ManagerBasedRlEnvCfg, mu: tuple[float, float] | None = None) -> ManagerBasedRlEnvCfg:
+    """Draw the sole friction from ``mu`` (default ``DUKKI_FOOT_MU``) where the task has a ``foot_friction``
+    event."""
+    mu = dukki_foot_mu() if mu is None else mu
+    if mu is None or "foot_friction" not in cfg.events:
+        return cfg
+    cfg.events["foot_friction"].params["ranges"] = (float(mu[0]), float(mu[1]))
+    return cfg
+
+
 def dukki_action_rate() -> float | None:
     """``DUKKI_ACTION_RATE``: a fixed ``action_rate_l2`` weight (negative) in place of the
     velocity recipe's ramp, whose final stage is -1.0. Unset: the recipe's."""
@@ -596,7 +655,8 @@ def use_slow_walk_training(
             weight=fine_yaw[0],
             params={"std": fine_yaw[1], "command_name": "twist"},
         )
-    if slow_share > 0.0 or turn is not None:
+    fast_share, fast_speed, fast_yaw = dukki_fast_walk()
+    if slow_share > 0.0 or turn is not None or fast_share > 0.0:
         twist = cfg.commands.get("twist")
         if not isinstance(twist, microduck_mdp.VelocityCommandCommandOnlyCfg):
             raise ValueError("the command buckets need the twist command to be VelocityCommandCommandOnlyCfg")
@@ -604,8 +664,12 @@ def use_slow_walk_training(
             twist.rel_turn_in_place_envs = turn[0]
             top = max(abs(v) for v in twist.ranges.ang_vel_z)
             twist.turn_in_place_min_frac = min(1.0, turn[1] / top)
-        if twist.rel_turn_in_place_envs + slow_share >= 1.0:
-            raise ValueError("turn-in-place and slow-walk shares must sum to under 1")
+        if twist.rel_turn_in_place_envs + slow_share + fast_share >= 1.0:
+            raise ValueError("turn-in-place, slow-walk and fast-walk shares must sum to under 1")
+        if fast_share > 0.0:
+            twist.rel_fast_walk_envs = fast_share
+            twist.fast_walk_speed = tuple(fast_speed)
+            twist.fast_walk_yaw = fast_yaw
         if slow_share > 0.0:
             twist.rel_slow_walk_envs = slow_share
             twist.slow_walk_speed = tuple(slow_speed)
@@ -1084,7 +1148,7 @@ def make_dukki_variant(
     cfg = use_kd_range(use_friction_ramp(use_dukki_friction(cfg)))
     cfg = use_straight_walking(use_action_rate_weight(use_slow_walk_training(cfg)))
     cfg = use_feet_squeeze(use_big_pushes(use_walk_margin(use_speed_range(use_sole_twist(use_sole_torsion(use_soft_ground(cfg)))))))
-    cfg = use_critic_physics(use_actor_history(cfg))
+    cfg = use_foot_mu(use_critic_physics(use_actor_history(cfg)))
     return use_legs_lowpass(apply_joint_stops(use_dukki_calibration_spread(cfg)))
 
 
@@ -1361,7 +1425,47 @@ def make_soft_transitions(cfg: ManagerBasedRlEnvCfg) -> ManagerBasedRlEnvCfg:
         cfg.rewards["trunk_rate_squared"] = RewardTermCfg(
             func=trunk_rate_squared, weight=soft[0], params={"cap": soft[1], "rising_only": soft[2]}
         )
+    still = dukki_sit_still_feet()
+    if still is not None:
+        # asset_cfg passed in params, so the reward manager resolves the site ids (a default argument is
+        # never resolved: site_ids stays slice(None), every site on the robot).
+        cfg.rewards["feet_speed_squared"] = RewardTermCfg(
+            func=feet_speed_squared, weight=still[0], params={"asset_cfg": SceneEntityCfg("robot", site_names=FOOT_SITES)}
+        )
+        cfg.rewards["trunk_yaw_rate_squared"] = RewardTermCfg(func=trunk_yaw_rate_squared, weight=still[1], params={})
     return cfg
+
+
+#: The sit-stand's soles (sites at the sole's centre on the walk and groundcontact models).
+FOOT_SITES = ("left_foot", "right_foot")
+
+
+def feet_speed_squared(env, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Sum over the sites in ``asset_cfg`` (the soles, FOOT_SITES) of their squared speed [(m/s)^2]:
+    sliding, lifting and stepping all count; a planted foot costs nothing."""
+    v = env.scene[asset_cfg.name].data.site_lin_vel_w[:, asset_cfg.site_ids]
+    return torch.nan_to_num(v, nan=0.0).pow(2).sum(dim=(1, 2))
+
+
+def trunk_yaw_rate_squared(env, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG) -> torch.Tensor:
+    """The trunk's yaw rate squared, as the gyro reads it [(rad/s)^2]."""
+    return torch.nan_to_num(env.scene[asset_cfg.name].data.root_link_ang_vel_b[:, 2], nan=0.0) ** 2
+
+
+def dukki_sit_still_feet() -> tuple[float, float] | None:
+    """``DUKKI_SIT_STILL_FEET`` ("feet_weight,yaw_weight", both <= 0, per second): the costs on the
+    soles' squared speed and the trunk's squared yaw rate in the sit-stand (module docstring, 17).
+    Unset: off."""
+    text = os.environ.get("DUKKI_SIT_STILL_FEET")
+    if not text:
+        return None
+    parts = text.split(",")
+    if len(parts) != 2:
+        raise ValueError(f"DUKKI_SIT_STILL_FEET must be feet_weight,yaw_weight; got {text!r}")
+    feet, yaw = float(parts[0]), float(parts[1])
+    if feet > 0.0 or yaw > 0.0:
+        raise ValueError(f"DUKKI_SIT_STILL_FEET weights must be <= 0; got {text!r}")
+    return feet, yaw
 
 
 # ─────────────────────────────────────────────────────────────────────────────

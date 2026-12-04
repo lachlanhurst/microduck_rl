@@ -57,6 +57,8 @@ def main():
     ap.add_argument("--terrain", help="TYPE:ROW on a terrain task, e.g. stairs:4 (rows 0..4 of rising difficulty)")
     ap.add_argument("--start-x", type=float, default=0.0, help="start this far [m] from the tile centre along x (with --yaw)")
     ap.add_argument("--yaw", type=float, help="starting heading [deg], at the tile's centre (default: the task's random reset)")
+    ap.add_argument("--fixed-camera", action="store_true",
+                    help="keep the camera's azimuth at the starting heading (default: turn with the trunk, which hides a twist)")
     ap.add_argument("--robot-filters", action="store_true", help="robotd's target low-pass: legs 0.7, head 0.5")
     args = ap.parse_args()
 
@@ -173,6 +175,7 @@ def main():
     if log:
         log.write("t,segment,vx_cmd,height,tilt_deg,vx,vy,yaw_rate," + ",".join(f"tau_{n.replace(' ', '_')}" for n in names) + "\n")
     t = 0.0
+    heading0 = None
     with torch.no_grad():
         for name, vx, vy, yaw, secs in segments:
             for _ in range(int(round(secs / env.step_dt))):
@@ -185,6 +188,9 @@ def main():
                 pos = mj_data.xpos[trunk].copy()
                 look = pos if look is None else 0.9 * look + 0.1 * pos  # smooth the follow
                 heading = np.degrees(robot.data.heading_w[0].item())
+                if args.fixed_camera:
+                    heading0 = heading if heading0 is None else heading0
+                    heading = heading0
                 cam.lookat[:] = [look[0], look[1], look[2] - 0.03]
                 cam.azimuth = heading + args.azimuth
                 renderer.update_scene(mj_data, camera=cam)

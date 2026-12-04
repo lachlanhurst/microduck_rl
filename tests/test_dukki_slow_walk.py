@@ -312,3 +312,52 @@ def test_stand_expert_coef_switch(monkeypatch):
     monkeypatch.setenv("DUKKI_STAND_EXPERT_COEF", "-1")
     with pytest.raises(ValueError):
         dk.dukki_stand_expert_coef()
+
+
+def test_fast_walk_switch(monkeypatch):
+    """DUKKI_FAST_WALK (dukki.py, item 18): off by default, parsed, refused when bad, and the bucket draws
+    forward commands in its range with a turn no larger than its yaw."""
+    assert dk.dukki_fast_walk() == (0.0, (0.5, 0.8), 0.0)
+    assert load_env_cfg("Mjlab-Velocity-Flat-Dukki").commands["twist"].rel_fast_walk_envs == 0.0
+    for bad in ("0.3,0.5", "1.0,0.5,0.8", "0.3,0.8,0.5", "0.3,0.5,0.8,-1"):
+        monkeypatch.setenv("DUKKI_FAST_WALK", bad)
+        with pytest.raises(ValueError):
+            dk.dukki_fast_walk()
+    monkeypatch.setenv("DUKKI_FAST_WALK", "0.5,0.6,1.0,0.3")
+    assert dk.dukki_fast_walk() == (0.5, (0.6, 1.0), 0.3)
+    monkeypatch.setenv("DUKKI_TURN_IN_PLACE", "0.6,0.4")
+    with pytest.raises(ValueError):
+        dk.use_slow_walk_training(load_env_cfg("Mjlab-Velocity-Flat-Dukki"))  # 0.6 + 0.5 >= 1
+    monkeypatch.delenv("DUKKI_TURN_IN_PLACE")
+    cfg = load_env_cfg("Mjlab-Velocity-Flat-Dukki", play=True)
+    cfg.scene.num_envs = 64
+    cfg = dk.use_slow_walk_training(cfg)
+    twist_cfg = cfg.commands["twist"]
+    assert twist_cfg.rel_fast_walk_envs == 0.5 and twist_cfg.fast_walk_speed == (0.6, 1.0) and twist_cfg.fast_walk_yaw == 0.3
+    twist_cfg.rel_turn_in_place_envs = 0.0
+    env = ManagerBasedRlEnv(cfg=cfg, device="cpu")
+    try:
+        env.reset()
+        twist = env.command_manager.get_term("twist")
+        twist._resample_command(torch.arange(64))
+        cmd = twist.vel_command_b
+        fast = (cmd[:, 0] >= 0.6) & (cmd[:, 0] <= 1.0) & (cmd[:, 1] == 0) & (cmd[:, 2].abs() <= 0.3)
+        assert 16 <= int(fast.sum()) <= 52
+        assert not twist.is_standing_env[fast].any()
+    finally:
+        env.close()
+
+
+def test_foot_mu_switch(monkeypatch):
+    """DUKKI_FOOT_MU (dukki.py, item 19): off by default (the recipe's 0.7 to 1.3), parsed, refused when bad,
+    and it sets the walk task's sole friction draw."""
+    assert dk.dukki_foot_mu() is None
+    assert load_env_cfg("Mjlab-Velocity-Flat-Dukki").events["foot_friction"].params["ranges"] == (0.7, 1.3)
+    for bad in ("0.3", "0.8,0.3", "0,1", "0.3,0.5,0.9"):
+        monkeypatch.setenv("DUKKI_FOOT_MU", bad)
+        with pytest.raises(ValueError):
+            dk.dukki_foot_mu()
+    monkeypatch.setenv("DUKKI_FOOT_MU", "0.3,1.3")
+    assert dk.dukki_foot_mu() == (0.3, 1.3)
+    cfg = dk.use_foot_mu(load_env_cfg("Mjlab-Velocity-Flat-Dukki"))
+    assert cfg.events["foot_friction"].params["ranges"] == (0.3, 1.3)

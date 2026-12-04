@@ -386,6 +386,35 @@ def test_sit_stall_counts_from_the_sit_command():
     assert term(env).tolist() == [1.0, 0.0, 0.0]
 
 
+def test_sit_still_feet(monkeypatch):
+    from types import SimpleNamespace
+
+    from mjlab.tasks.registry import load_env_cfg
+
+    from mjlab_microduck.tasks import dukki
+
+    monkeypatch.delenv("DUKKI_SIT_STILL_FEET", raising=False)
+    assert dukki.dukki_sit_still_feet() is None
+    monkeypatch.setenv("DUKKI_SIT_STILL_FEET", "-100,-2")
+    assert dukki.dukki_sit_still_feet() == (-100.0, -2.0)
+    cfg = dukki.make_soft_transitions(load_env_cfg("Mjlab-SitStand-Flat-Dukki"))
+    assert cfg.rewards["feet_speed_squared"].weight == -100.0
+    # The soles only: the manager resolves an asset_cfg given in params, never a default argument.
+    assert cfg.rewards["feet_speed_squared"].params["asset_cfg"].site_names == dukki.FOOT_SITES
+    assert cfg.rewards["trunk_yaw_rate_squared"].weight == -2.0
+    for bad in ("100,-2", "-1", "-1,-2,-3"):
+        monkeypatch.setenv("DUKKI_SIT_STILL_FEET", bad)
+        with pytest.raises(ValueError):
+            dukki.dukki_sit_still_feet()
+
+    v = torch.tensor([[[0.1, 0.0, 0.0], [0.0, 0.2, 0.3]], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]])
+    w = torch.tensor([[0.5, 0.5, 2.0], [0.0, 0.0, -1.0]])
+    env = SimpleNamespace(scene={"robot": SimpleNamespace(data=SimpleNamespace(site_lin_vel_w=v, root_link_ang_vel_b=w))})
+    asset = SimpleNamespace(name="robot", site_ids=[0, 1])
+    assert dukki.feet_speed_squared(env, asset).tolist() == pytest.approx([0.01 + 0.04 + 0.09, 0.0])
+    assert dukki.trunk_yaw_rate_squared(env).tolist() == pytest.approx([4.0, 1.0])
+
+
 def test_stand_stall_and_vertical_speed_squared():
     from types import SimpleNamespace
 
