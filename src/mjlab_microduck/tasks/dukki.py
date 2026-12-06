@@ -150,6 +150,17 @@ The critic keeps the true joint velocity (privileged).
     forwards at speed on the robot (03/12/2026); in simulation it never falls at 0.5 or above and falls
     forwards at 0.35, the feet slipping first (microduck_rl scripts/dukki_fall_probe.py).
 
+20. Walking without hopping, off by default. ``DUKKI_NO_FLIGHT="weight"`` (<= 0, per second) charges
+    the time with no sole on the floor (``no_sole_down``, on the walk tasks' ``feet_ground_contact``
+    sensor). Run D 15995 hops from foot to foot: at each step neither sole is down for a tick or two,
+    and robotd's contact odometry, which takes a planted foot as fixed, loses the distance covered
+    then (12 to 19 % short in simulation with a perfect IMU, 10 to 17 % on the robot at pad speeds;
+    dukki docs/mapping-study.md, 05/12/2026). ``runs/odom_sim.py`` measures it.
+    ``DUKKI_PLANTED_FOOT="weight"`` (<= 0, per second per m/s) charges the horizontal speed of the lower
+    sole instead (``lower_sole_speed``): the odometry's own assumption, that the foot it stands on does
+    not move, and the rate at which its estimate goes wrong when it does. It charges a hop, an early
+    lift-off and a sliding stance foot alike, and leaves the swing foot alone.
+
 Gain sweep. ``DUKKI_KP`` [N.m/rad] and ``DUKKI_KD`` [N.m.s/rad] set the gains
 of every joint (default dukki_constants.J288_KP / J288_KD). They are read when
 the tasks are registered, so set them on the command line:
@@ -593,6 +604,67 @@ def use_foot_mu(cfg: ManagerBasedRlEnvCfg, mu: tuple[float, float] | None = None
     if mu is None or "foot_friction" not in cfg.events:
         return cfg
     cfg.events["foot_friction"].params["ranges"] = (float(mu[0]), float(mu[1]))
+    return cfg
+
+
+def no_sole_down(env, sensor_name: str = "feet_ground_contact") -> torch.Tensor:
+    """1 while neither sole touches the floor, else 0 (module docstring, 20)."""
+    if sensor_name not in env.scene.sensors:
+        return torch.zeros(env.num_envs, device=env.device)
+    found = env.scene.sensors[sensor_name].data.found
+    found = torch.nan_to_num(found.view(found.shape[0], -1), nan=1.0)
+    return (found <= 0).all(dim=-1).float()
+
+
+def dukki_no_flight() -> float | None:
+    """``DUKKI_NO_FLIGHT`` (weight <= 0, per second with no sole down). Unset: off."""
+    text = os.environ.get("DUKKI_NO_FLIGHT")
+    if not text:
+        return None
+    weight = float(text)
+    if weight > 0.0:
+        raise ValueError(f"DUKKI_NO_FLIGHT must be <= 0; got {text!r}")
+    return weight
+
+
+def use_no_flight(cfg: ManagerBasedRlEnvCfg, weight: float | None = None) -> ManagerBasedRlEnvCfg:
+    """Charge the time with no sole down on the walk tasks (those with the feet sensor's ``air_time``)."""
+    weight = dukki_no_flight() if weight is None else weight
+    if not weight or "air_time" not in cfg.rewards:
+        return cfg
+    cfg.rewards["no_sole_down"] = RewardTermCfg(func=no_sole_down, weight=weight, params={"sensor_name": "feet_ground_contact"})
+    return cfg
+
+
+def lower_sole_speed(env, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Horizontal speed [m/s] of whichever sole (``asset_cfg``'s sites, FOOT_SITES) is lower (module
+    docstring, 20)."""
+    data = env.scene[asset_cfg.name].data
+    z = torch.nan_to_num(data.site_pos_w[:, asset_cfg.site_ids, 2], nan=0.0)
+    v = torch.nan_to_num(data.site_lin_vel_w[:, asset_cfg.site_ids, :2], nan=0.0)
+    lower = z.argmin(dim=1)
+    return v[torch.arange(v.shape[0], device=v.device), lower].norm(dim=-1)
+
+
+def dukki_planted_foot() -> float | None:
+    """``DUKKI_PLANTED_FOOT`` (weight <= 0, per second per m/s of the lower sole). Unset: off."""
+    text = os.environ.get("DUKKI_PLANTED_FOOT")
+    if not text:
+        return None
+    weight = float(text)
+    if weight > 0.0:
+        raise ValueError(f"DUKKI_PLANTED_FOOT must be <= 0; got {text!r}")
+    return weight
+
+
+def use_planted_foot(cfg: ManagerBasedRlEnvCfg, weight: float | None = None) -> ManagerBasedRlEnvCfg:
+    """Charge the lower sole's horizontal speed on the walk tasks."""
+    weight = dukki_planted_foot() if weight is None else weight
+    if not weight or "air_time" not in cfg.rewards:
+        return cfg
+    cfg.rewards["lower_sole_speed"] = RewardTermCfg(
+        func=lower_sole_speed, weight=weight, params={"asset_cfg": SceneEntityCfg("robot", site_names=("left_foot", "right_foot"))}
+    )
     return cfg
 
 
@@ -1148,7 +1220,7 @@ def make_dukki_variant(
     cfg = use_kd_range(use_friction_ramp(use_dukki_friction(cfg)))
     cfg = use_straight_walking(use_action_rate_weight(use_slow_walk_training(cfg)))
     cfg = use_feet_squeeze(use_big_pushes(use_walk_margin(use_speed_range(use_sole_twist(use_sole_torsion(use_soft_ground(cfg)))))))
-    cfg = use_foot_mu(use_critic_physics(use_actor_history(cfg)))
+    cfg = use_planted_foot(use_no_flight(use_foot_mu(use_critic_physics(use_actor_history(cfg)))))
     return use_legs_lowpass(apply_joint_stops(use_dukki_calibration_spread(cfg)))
 
 
